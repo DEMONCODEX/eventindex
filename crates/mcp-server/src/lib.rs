@@ -111,6 +111,9 @@ pub struct ComplianceCheckParams {
     /// Roles held by the requesting user, e.g. ["treasury"] or ["executive"]. Covered roles trigger MNPI attestation.
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Organization or agency affiliations of the hedger, e.g. ["Acme Pharma"]. Matches against policy `mnpi_config.restricted_parties` are blocked with MNPIViolation even if an attestation is provided.
+    #[serde(default)]
+    pub affiliations: Vec<String>,
     /// Surface identifier the order targets.
     pub surface_id: String,
     /// Surface taxonomy, e.g. "regulatory", "macro", "infrastructure", "weather". Blocked taxonomies are rejected.
@@ -594,7 +597,7 @@ impl EventIndexMcp {
     }
 
     #[tool(
-        description = "Run the compliance router's pre-trade check on a proposed order without placing it. Evaluates taxonomy blocks, jurisdiction and retail rules, hedger tier, EQC approval, the policy's time rules (trading hours, blackout periods, pre-event freezes) at order_time, position/notional limits and MNPI attestation, and returns the decision, violations, warnings and required attestations.",
+        description = "Run the compliance router's pre-trade check on a proposed order without placing it. Evaluates taxonomy blocks, jurisdiction and retail rules, hedger tier, EQC approval, the policy's time rules (trading hours, blackout periods, pre-event freezes) at order_time, position/notional limits, MNPI restricted-party blocks (MNPIViolation, which cannot be overridden by attestation) and MNPI attestation, and returns the decision, violations, warnings and required attestations.",
         annotations(
             title = "Pre-trade compliance check",
             read_only_hint = true,
@@ -646,6 +649,7 @@ impl EventIndexMcp {
                 tier,
                 jurisdiction: jurisdiction.clone(),
                 roles: p.roles.iter().map(|r| r.to_lowercase()).collect(),
+                affiliations: p.affiliations.clone(),
                 is_retail: p.is_retail,
                 compliance_status: ComplianceStatus::Approved,
             },
@@ -768,6 +772,7 @@ impl EventIndexMcp {
             tier: default_tier(),
             is_retail: false,
             roles: Vec::new(),
+            affiliations: Vec::new(),
             surface_id: "FDA-APPROVAL-XYZ".into(),
             taxonomy: "sports".into(),
             eqc_approved: true,
