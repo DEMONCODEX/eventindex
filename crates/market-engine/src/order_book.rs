@@ -1,6 +1,71 @@
 use eventindex_shared::types::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// Full probability (`1.0`) expressed in the engine's integer price units (cents).
+pub const FULL_PROBABILITY_CENTS: u64 = 100;
+
+/// Integer-cent bounds identifying one interval-claim market in a surface ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct IntervalBound {
+    pub lower_bound_cents: i64,
+    pub upper_bound_cents: i64,
+}
+
+/// Identifier for one edge-strike market in a surface ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EdgeStrikeKey {
+    pub threshold_cents: i64,
+    pub direction: StrikeDirection,
+}
+
+/// Type of cross-market arbitrage violation between an edge strike and its matching intervals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LadderArbitrageKind {
+    /// Edge strike best bid exceeds the summed best asks of its matching intervals.
+    BidAboveIntervalAsks,
+    /// Edge strike best ask is below the summed best bids of its matching intervals.
+    AskBelowIntervalBids,
+}
+
+/// One detected edge-strike arbitrage violation against its matching intervals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeStrikeViolation {
+    pub strike: EdgeStrikeKey,
+    pub kind: LadderArbitrageKind,
+    pub strike_price_cents: u64,
+    pub interval_sum_cents: u64,
+}
+
+/// Coherence report for a surface's interval-claim ladder and edge-strike books.
+///
+/// All prices and sums operate in the engine's integer price units (cents, where
+/// [`FULL_PROBABILITY_CENTS`] = `100` corresponds to probability `1.0`) to avoid
+/// floating-point drift. Empty book sides are reported as missing data (`None`),
+/// never as zero prices.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LadderCoherence {
+    /// Sorted, deduplicated interval markets supplied by the caller.
+    pub expected_intervals: Vec<IntervalBound>,
+    /// Expected intervals that are absent from the book or missing a bid or ask.
+    pub missing_intervals: Vec<IntervalBound>,
+    /// True when the expected ladder is non-empty and every interval has both a bid and an ask.
+    pub is_complete: bool,
+    /// Sum of best bids across expected intervals when all have bids.
+    pub sum_best_bids_cents: Option<u64>,
+    /// Sum of best asks across expected intervals when all have asks.
+    pub sum_best_asks_cents: Option<u64>,
+    /// Sum of interval mid-prices (`(sum_bids + sum_asks) / 2.0`) when `is_complete` is true.
+    pub sum_mids_cents: Option<f64>,
+    /// True when `is_complete` and `sum_best_asks_cents < 100` (buy-all-intervals lock).
+    pub asks_below_one: bool,
+    /// True when `is_complete` and `sum_best_bids_cents > 100` (sell-all-intervals lock).
+    pub bids_above_one: bool,
+    /// Edge-strike arbitrage violations detected against matching intervals.
+    pub edge_strike_violations: Vec<EdgeStrikeViolation>,
+    /// Edge strikes skipped because their matching intervals are absent or missing a bid or ask.
+    pub incomplete_edge_strikes: Vec<EdgeStrikeKey>,
+}
 
 /// Key for identifying a specific market within a surface
 /// Markets are segmented by instrument type (interval range or edge strike)
@@ -318,6 +383,157 @@ impl OrderBook {
             + self.asks.values().map(|v| v.len()).sum::<usize>()
     }
 
+    /// Check coherence across a surface's interval-claim ladder and edge-strike books.
+    ///
+    /// `expected_intervals` defines the exhaustive set of mutually exclusive intervals
+    /// that make up a complete ladder. All prices and sums use the engine's integer
+    /// price units (cents, where `100` cents = probability `1.0`) to avoid float drift.
+    ///
+    /// Missing intervals or empty bid/ask sides are reported via `missing_intervals`,
+    /// `None` sums, and `incomplete_edge_strikes` rather than treated as zero prices or
+    /// flagged as arbitrage.
+    pub fn ladder_coherence(&self, expected_intervals: &[IntervalBound]) -> LadderCoherence {
+        let intervals: Vec<IntervalBound> = expected_intervals
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let mut missing_intervals = Vec::new();
+        let mut quotes: HashMap<IntervalBound, (Option<u64>, Option<u64>)> = HashMap::new();
+        let mut bid_sum: Option<u64> = (!intervals.is_empty()).then_some(0);
+        let mut ask_sum: Option<u64> = (!intervals.is_empty()).then_some(0);
+
+        for &bound in &intervals {
+            let key = MarketKey::IntervalClaim {
+                lower_bound_cents: bound.lower_bound_cents,
+                upper_bound_cents: bound.upper_bound_cents,
+            };
+            let (bid, ask) = match self.markets.get(&key) {
+                Some(market) => (market.best_bid(), market.best_ask()),
+                None => (None, None),
+            };
+            match bid {
+                Some(b) => bid_sum = bid_sum.map(|acc| acc.saturating_add(b)),
+                None => bid_sum = None,
+            }
+            match ask {
+                Some(a) => ask_sum = ask_sum.map(|acc| acc.saturating_add(a)),
+                None => ask_sum = None,
+            }
+            if bid.is_none() || ask.is_none() {
+                missing_intervals.push(bound);
+            }
+            quotes.insert(bound, (bid, ask));
+        }
+
+        let is_complete = !intervals.is_empty() && missing_intervals.is_empty();
+        let sum_mids_cents = match (is_complete, bid_sum, ask_sum) {
+            (true, Some(b), Some(a)) => Some((b as f64 + a as f64) / 2.0),
+            _ => None,
+        };
+        let asks_below_one = is_complete && ask_sum.is_some_and(|a| a < FULL_PROBABILITY_CENTS);
+        let bids_above_one = is_complete && bid_sum.is_some_and(|b| b > FULL_PROBABILITY_CENTS);
+
+        let mut strikes: Vec<(EdgeStrikeKey, &MarketOrderBook)> = self
+            .markets
+            .iter()
+            .filter_map(|(key, book)| match key {
+                MarketKey::EdgeStrike {
+                    threshold_cents,
+                    direction,
+                } => Some((
+                    EdgeStrikeKey {
+                        threshold_cents: *threshold_cents,
+                        direction: *direction,
+                    },
+                    book,
+                )),
+                _ => None,
+            })
+            .collect();
+        strikes.sort_by_key(|(s, _)| {
+            (
+                s.threshold_cents,
+                matches!(s.direction, StrikeDirection::Below),
+            )
+        });
+
+        let mut edge_strike_violations = Vec::new();
+        let mut incomplete_edge_strikes = Vec::new();
+
+        for (strike, market) in strikes {
+            let matching: Vec<IntervalBound> = intervals
+                .iter()
+                .copied()
+                .filter(|b| match strike.direction {
+                    StrikeDirection::Above => b.lower_bound_cents >= strike.threshold_cents,
+                    StrikeDirection::Below => b.upper_bound_cents <= strike.threshold_cents,
+                })
+                .collect();
+
+            if matching.is_empty() {
+                incomplete_edge_strikes.push(strike);
+                continue;
+            }
+
+            let mut m_bid_sum: u64 = 0;
+            let mut m_ask_sum: u64 = 0;
+            let mut complete_match = true;
+            for bound in matching {
+                match quotes.get(&bound).copied() {
+                    Some((Some(b), Some(a))) => {
+                        m_bid_sum = m_bid_sum.saturating_add(b);
+                        m_ask_sum = m_ask_sum.saturating_add(a);
+                    }
+                    _ => {
+                        complete_match = false;
+                        break;
+                    }
+                }
+            }
+            if !complete_match {
+                incomplete_edge_strikes.push(strike);
+                continue;
+            }
+
+            if let Some(strike_bid) = market.best_bid() {
+                if strike_bid > m_ask_sum {
+                    edge_strike_violations.push(EdgeStrikeViolation {
+                        strike,
+                        kind: LadderArbitrageKind::BidAboveIntervalAsks,
+                        strike_price_cents: strike_bid,
+                        interval_sum_cents: m_ask_sum,
+                    });
+                }
+            }
+            if let Some(strike_ask) = market.best_ask() {
+                if strike_ask < m_bid_sum {
+                    edge_strike_violations.push(EdgeStrikeViolation {
+                        strike,
+                        kind: LadderArbitrageKind::AskBelowIntervalBids,
+                        strike_price_cents: strike_ask,
+                        interval_sum_cents: m_bid_sum,
+                    });
+                }
+            }
+        }
+
+        LadderCoherence {
+            expected_intervals: intervals,
+            missing_intervals,
+            is_complete,
+            sum_best_bids_cents: bid_sum,
+            sum_best_asks_cents: ask_sum,
+            sum_mids_cents,
+            asks_below_one,
+            bids_above_one,
+            edge_strike_violations,
+            incomplete_edge_strikes,
+        }
+    }
+
     /// Get order book summary
     pub fn summary(&self) -> OrderBookSummary {
         OrderBookSummary {
@@ -541,5 +757,161 @@ mod tests {
         half.cleanup();
 
         assert_eq!(half.total_depth(), 35);
+    }
+
+    fn bound(lower_cents: i64, upper_cents: i64) -> IntervalBound {
+        IntervalBound {
+            lower_bound_cents: lower_cents,
+            upper_bound_cents: upper_cents,
+        }
+    }
+
+    fn three_bucket_ladder() -> Vec<IntervalBound> {
+        vec![bound(0, 5000), bound(5000, 10000), bound(10000, 15000)]
+    }
+
+    fn quote_interval(book: &mut OrderBook, lower: f64, upper: f64, bid: u64, ask: u64) {
+        book.add_order(create_interval_order(OrderSide::Buy, bid, lower, upper));
+        book.add_order(create_interval_order(OrderSide::Sell, ask, lower, upper));
+    }
+
+    #[test]
+    fn ladder_coherence_accepts_coherent_ladder_and_strikes() {
+        let mut book = OrderBook::new("TEST".to_string());
+        quote_interval(&mut book, 0.0, 50.0, 29, 31);
+        quote_interval(&mut book, 50.0, 100.0, 39, 41);
+        quote_interval(&mut book, 100.0, 150.0, 29, 31);
+
+        // Above 50 matches [50, 100) + [100, 150): bids sum 68, asks sum 72.
+        book.add_order(create_edge_strike_order(
+            OrderSide::Buy,
+            69,
+            50.0,
+            StrikeDirection::Above,
+        ));
+        book.add_order(create_edge_strike_order(
+            OrderSide::Sell,
+            71,
+            50.0,
+            StrikeDirection::Above,
+        ));
+
+        let report = book.ladder_coherence(&three_bucket_ladder());
+        assert!(report.is_complete);
+        assert!(report.missing_intervals.is_empty());
+        assert_eq!(report.sum_best_bids_cents, Some(97));
+        assert_eq!(report.sum_best_asks_cents, Some(103));
+        assert_eq!(report.sum_mids_cents, Some(100.0));
+        assert!(!report.asks_below_one);
+        assert!(!report.bids_above_one);
+        assert!(report.edge_strike_violations.is_empty());
+        assert!(report.incomplete_edge_strikes.is_empty());
+    }
+
+    #[test]
+    fn ladder_coherence_flags_asks_below_one_and_bids_above_one() {
+        let mut low_asks = OrderBook::new("LOW".to_string());
+        quote_interval(&mut low_asks, 0.0, 50.0, 25, 30);
+        quote_interval(&mut low_asks, 50.0, 100.0, 25, 30);
+        quote_interval(&mut low_asks, 100.0, 150.0, 25, 35);
+        let low = low_asks.ladder_coherence(&three_bucket_ladder());
+        assert!(low.is_complete);
+        assert_eq!(low.sum_best_asks_cents, Some(95));
+        assert!(low.asks_below_one);
+        assert!(!low.bids_above_one);
+
+        let mut high_bids = OrderBook::new("HIGH".to_string());
+        quote_interval(&mut high_bids, 0.0, 50.0, 35, 40);
+        quote_interval(&mut high_bids, 50.0, 100.0, 35, 40);
+        quote_interval(&mut high_bids, 100.0, 150.0, 35, 40);
+        let high = high_bids.ladder_coherence(&three_bucket_ladder());
+        assert!(high.is_complete);
+        assert_eq!(high.sum_best_bids_cents, Some(105));
+        assert!(!high.asks_below_one);
+        assert!(high.bids_above_one);
+    }
+
+    #[test]
+    fn ladder_coherence_reports_missing_interval_and_empty_side_without_zeroing() {
+        let mut book = OrderBook::new("INC".to_string());
+        quote_interval(&mut book, 0.0, 50.0, 20, 25);
+        // Second interval has only a bid (no ask).
+        book.add_order(create_interval_order(OrderSide::Buy, 30, 50.0, 100.0));
+        // Third interval is absent entirely.
+        book.add_order(create_edge_strike_order(
+            OrderSide::Buy,
+            90,
+            50.0,
+            StrikeDirection::Above,
+        ));
+
+        let report = book.ladder_coherence(&three_bucket_ladder());
+        assert!(!report.is_complete);
+        assert_eq!(
+            report.missing_intervals,
+            vec![bound(5000, 10000), bound(10000, 15000)]
+        );
+        assert_eq!(report.sum_best_bids_cents, None);
+        assert_eq!(report.sum_best_asks_cents, None);
+        assert_eq!(report.sum_mids_cents, None);
+        assert!(!report.asks_below_one);
+        assert!(!report.bids_above_one);
+        assert!(report.edge_strike_violations.is_empty());
+        assert_eq!(
+            report.incomplete_edge_strikes,
+            vec![EdgeStrikeKey {
+                threshold_cents: 5000,
+                direction: StrikeDirection::Above,
+            }]
+        );
+    }
+
+    #[test]
+    fn ladder_coherence_flags_edge_strike_violations() {
+        let mut book = OrderBook::new("STRIKE".to_string());
+        quote_interval(&mut book, 0.0, 50.0, 29, 31);
+        quote_interval(&mut book, 50.0, 100.0, 39, 41);
+        quote_interval(&mut book, 100.0, 150.0, 29, 31);
+
+        // Above 50 matches [50, 100) + [100, 150): bids 68, asks 72. Bid 75 > 72.
+        book.add_order(create_edge_strike_order(
+            OrderSide::Buy,
+            75,
+            50.0,
+            StrikeDirection::Above,
+        ));
+        // Below 50 matches [0, 50): bid 29, ask 31. Ask 25 < 29.
+        book.add_order(create_edge_strike_order(
+            OrderSide::Sell,
+            25,
+            50.0,
+            StrikeDirection::Below,
+        ));
+
+        let report = book.ladder_coherence(&three_bucket_ladder());
+        assert!(report.is_complete);
+        assert_eq!(
+            report.edge_strike_violations,
+            vec![
+                EdgeStrikeViolation {
+                    strike: EdgeStrikeKey {
+                        threshold_cents: 5000,
+                        direction: StrikeDirection::Above,
+                    },
+                    kind: LadderArbitrageKind::BidAboveIntervalAsks,
+                    strike_price_cents: 75,
+                    interval_sum_cents: 72,
+                },
+                EdgeStrikeViolation {
+                    strike: EdgeStrikeKey {
+                        threshold_cents: 5000,
+                        direction: StrikeDirection::Below,
+                    },
+                    kind: LadderArbitrageKind::AskBelowIntervalBids,
+                    strike_price_cents: 25,
+                    interval_sum_cents: 29,
+                },
+            ]
+        );
     }
 }

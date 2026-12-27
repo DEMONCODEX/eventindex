@@ -9,6 +9,8 @@ pub use engine::{
 };
 pub use matching::{MatchingEngine, OrderResult};
 pub use order_book::{
-    HalfBook, MarketKey, MarketOrderBook, OrderBook, OrderBookSummary, PriceLevel,
+    EdgeStrikeKey, EdgeStrikeViolation, HalfBook, IntervalBound, LadderArbitrageKind,
+    LadderCoherence, MarketKey, MarketOrderBook, OrderBook, OrderBookSummary, PriceLevel,
+    FULL_PROBABILITY_CENTS,
 };
 pub use storage::{MarketStorage, StorageStats};
