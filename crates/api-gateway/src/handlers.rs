@@ -301,6 +301,9 @@ fn order_compliance_context(
             tier: profile.tier,
             jurisdiction: profile.jurisdiction.trim().to_ascii_uppercase(),
             roles: profile.roles.iter().map(|r| r.to_lowercase()).collect(),
+            // REST orders carry no affiliations yet; restricted-party matching
+            // still applies to the hedger id.
+            affiliations: Vec::new(),
             is_retail: profile.is_retail,
             compliance_status: profile.compliance_status,
         },
