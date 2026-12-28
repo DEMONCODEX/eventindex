@@ -266,6 +266,55 @@ async fn compliance_decisions_follow_the_policy_graph() {
 }
 
 #[tokio::test]
+async fn restricted_parties_are_blocked_via_mcp_even_with_attestation() {
+    let mut policy = PolicyGraph::new();
+    policy.mnpi_config.restricted_parties.insert(
+        "FDA-APPROVAL-XYZ".to_string(),
+        vec![compliance_router::RestrictedParty {
+            hedger_id: None,
+            affiliation: Some("Acme Pharma".to_string()),
+            reason: Some("Issuer employee".to_string()),
+        }],
+    );
+    let client = connect(EventIndexMcp::new(policy)).await;
+
+    let blocked = call(
+        &client,
+        "check_order_compliance",
+        order(json!({
+            "affiliations": ["acme pharma"],
+            "roles": ["executive"],
+            "has_mnpi_attestation": true,
+        })),
+    )
+    .await;
+    let blocked = structured(&blocked);
+    assert_eq!(blocked["approved"], json!(false));
+    assert_eq!(
+        blocked["violations"][0]["violation_type"],
+        json!("MNPIViolation")
+    );
+
+    let allowed = call(
+        &client,
+        "check_order_compliance",
+        order(json!({"affiliations": ["Other Corp"]})),
+    )
+    .await;
+    assert_eq!(structured(&allowed)["approved"], json!(true));
+
+    let tools = client.list_all_tools().await.unwrap();
+    let check_tool = tools
+        .iter()
+        .find(|t| t.name == "check_order_compliance")
+        .unwrap();
+    let desc = check_tool.description.as_deref().unwrap_or("");
+    assert!(desc.contains("MNPIViolation"), "description was: {desc}");
+
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn config_blocked_taxonomies_extend_the_policy() {
     let client = connect(EventIndexMcp::new(policy_with_extra_blocks([
         "crime", "Lottery",
