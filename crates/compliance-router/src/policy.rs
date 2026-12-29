@@ -16,6 +16,23 @@ pub const EU_MEMBER_STATES: &[&str] = &[
     "DE", "FR", "IT", "ES", "NL", "BE", "AT", "IE", "PT", "FI", "SE", "DK", "PL",
 ];
 
+/// Default blocked taxonomies taken from the categories named in
+/// 17 CFR 40.11(a)(1) (CFTC event contracts):
+/// <https://www.ecfr.gov/current/title-17/chapter-I/part-40/section-40.11>
+///
+/// The rule also names activity that is unlawful under State or Federal law.
+/// That is a legal judgement about a particular event, not a subject-matter
+/// tag, so it is not a default taxonomy here: it belongs in Event
+/// Qualification Committee review (`crates/eqc`). Deployments can still block
+/// a surface tag such as `unlawful` with `blocked_taxonomies` in config.
+pub const DEFAULT_BLOCKED_TAXONOMIES_CFTC_40_11: &[&str] =
+    &["terrorism", "assassination", "war", "gaming"];
+
+/// Additional default blocked taxonomies chosen as product policy. These are
+/// not required by 17 CFR 40.11(a)(1).
+pub const DEFAULT_BLOCKED_TAXONOMIES_PRODUCT: &[&str] =
+    &["sports", "entertainment", "elections", "celebrity"];
+
 /// Normalise and validate a configured jurisdiction code.
 ///
 /// Codes must be ISO 3166-1 alpha-2 (two ASCII letters, case-insensitive).
@@ -78,12 +95,16 @@ impl PolicyGraph {
             mnpi_config: MNPIConfig::default(),
         };
 
-        // Initialize default blocked taxonomies per CFTC guidance
-        graph.blocked_taxonomies.insert("sports".to_string());
-        graph.blocked_taxonomies.insert("entertainment".to_string());
-        graph.blocked_taxonomies.insert("gaming".to_string());
-        graph.blocked_taxonomies.insert("elections".to_string());
-        graph.blocked_taxonomies.insert("celebrity".to_string());
+        graph.blocked_taxonomies.extend(
+            DEFAULT_BLOCKED_TAXONOMIES_CFTC_40_11
+                .iter()
+                .map(|t| t.to_string()),
+        );
+        graph.blocked_taxonomies.extend(
+            DEFAULT_BLOCKED_TAXONOMIES_PRODUCT
+                .iter()
+                .map(|t| t.to_string()),
+        );
 
         // Initialize default jurisdiction rules
         graph.initialize_default_jurisdictions();
@@ -334,6 +355,11 @@ impl PolicyGraph {
             .collect();
         enhanced_surfaces.sort_unstable();
 
+        let mut restricted_parties: BTreeMap<&str, &Vec<RestrictedParty>> = BTreeMap::new();
+        for (key, parties) in &self.mnpi_config.restricted_parties {
+            restricted_parties.insert(key.as_str(), parties);
+        }
+
         let payload = serde_json::json!({
             "version": self.version,
             "nodes": nodes,
@@ -346,6 +372,7 @@ impl PolicyGraph {
                 "attestation_validity_hours": self.mnpi_config.attestation_validity_hours,
                 "enhanced_surfaces": enhanced_surfaces,
                 "covered_roles": self.mnpi_config.covered_roles,
+                "restricted_parties": restricted_parties,
             },
         });
         let bytes = serde_json::to_vec(&payload).expect("canonical policy JSON serialization");
@@ -602,6 +629,39 @@ impl Default for PositionLimits {
     }
 }
 
+/// A party prohibited from trading a surface or taxonomy due to MNPI risk.
+///
+/// Matches when `hedger_id` equals the hedger's identifier or `affiliation`
+/// matches any entry in the hedger's affiliations (trimmed, ASCII
+/// case-insensitive). If both fields are set, either match blocks the order.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestrictedParty {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hedger_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affiliation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl RestrictedParty {
+    /// Returns true if this restriction applies to the given hedger.
+    pub fn matches(&self, hedger_id: &str, affiliations: &[String]) -> bool {
+        let id_match = self.hedger_id.as_deref().is_some_and(|restricted| {
+            let restricted = restricted.trim();
+            !restricted.is_empty() && restricted.eq_ignore_ascii_case(hedger_id.trim())
+        });
+        let affiliation_match = self.affiliation.as_deref().is_some_and(|restricted| {
+            let restricted = restricted.trim();
+            !restricted.is_empty()
+                && affiliations
+                    .iter()
+                    .any(|aff| restricted.eq_ignore_ascii_case(aff.trim()))
+        });
+        id_match || affiliation_match
+    }
+}
+
 /// MNPI (Material Non-Public Information) configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MNPIConfig {
@@ -613,6 +673,9 @@ pub struct MNPIConfig {
     pub enhanced_surfaces: HashSet<String>,
     /// Roles that require MNPI attestation
     pub covered_roles: Vec<String>,
+    /// Parties hard-blocked from trading a surface id or taxonomy (cannot be overridden by attestation)
+    #[serde(default)]
+    pub restricted_parties: HashMap<String, Vec<RestrictedParty>>,
 }
 
 impl Default for MNPIConfig {
@@ -626,6 +689,7 @@ impl Default for MNPIConfig {
                 "insider".to_string(),
                 "board_member".to_string(),
             ],
+            restricted_parties: HashMap::new(),
         }
     }
 }
@@ -684,6 +748,18 @@ mod tests {
         assert!(graph.is_taxonomy_blocked("SPORTS")); // Case insensitive
         assert!(graph.is_taxonomy_blocked("entertainment"));
         assert!(!graph.is_taxonomy_blocked("macro"));
+
+        // 17 CFR 40.11(a)(1) categories are blocked by default (#29).
+        for t in DEFAULT_BLOCKED_TAXONOMIES_CFTC_40_11 {
+            assert!(graph.is_taxonomy_blocked(t), "{t}");
+        }
+        assert!(graph.is_taxonomy_blocked("terrorism"));
+        assert!(graph.is_taxonomy_blocked("WAR"));
+        // Product-policy defaults are kept.
+        for t in DEFAULT_BLOCKED_TAXONOMIES_PRODUCT {
+            assert!(graph.is_taxonomy_blocked(t), "{t}");
+        }
+        assert_eq!(graph.blocked_taxonomies.len(), 8);
 
         // Check jurisdiction rules
         assert!(graph.get_jurisdiction("US").is_some());
@@ -768,5 +844,17 @@ mod tests {
         g_early.add_node(node_early);
         g_late.add_node(node_late);
         assert_eq!(g_early.canonical_hash(), g_late.canonical_hash());
+
+        let mut restricted = PolicyGraph::new();
+        assert!(restricted.mnpi_config.restricted_parties.is_empty());
+        restricted.mnpi_config.restricted_parties.insert(
+            "FDA-APPROVAL-XYZ".to_string(),
+            vec![RestrictedParty {
+                hedger_id: None,
+                affiliation: Some("Acme Pharma".to_string()),
+                reason: Some("Issuer employee".to_string()),
+            }],
+        );
+        assert_ne!(restricted.canonical_hash(), h1);
     }
 }

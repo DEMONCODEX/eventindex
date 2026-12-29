@@ -149,6 +149,7 @@ pub struct HedgerInfo {
     pub tier: HedgerTier,
     pub jurisdiction: String,
     pub roles: Vec<String>,
+    pub affiliations: Vec<String>,
     pub is_retail: bool,
     pub compliance_status: ComplianceStatus,
 }
@@ -313,7 +314,16 @@ impl ComplianceChecker {
             return result;
         }
 
-        // 9. Check MNPI attestation
+        // 9. Block restricted parties for this surface or taxonomy (cannot be overridden by attestation)
+        if let Some(violation) = self.check_mnpi_restricted_party(context) {
+            let reason = violation.description.clone();
+            result.violations.push(violation);
+            result.approved = false;
+            result.decision = ComplianceDecision::Rejected { reason };
+            return result;
+        }
+
+        // 10. Check MNPI attestation
         if let Some(requirement) = self.check_mnpi_attestation(context) {
             // Check if valid attestation exists
             let has_valid_attestation = context.attestations.iter().any(|a| {
@@ -330,7 +340,7 @@ impl ComplianceChecker {
             }
         }
 
-        // 10. Add any warnings
+        // 11. Add any warnings
         self.add_warnings(&mut result, context);
 
         info!(
@@ -582,6 +592,62 @@ impl ComplianceChecker {
                     d
                 },
             });
+        }
+
+        None
+    }
+
+    /// Block hedgers explicitly restricted from trading a surface or taxonomy due to MNPI risk.
+    fn check_mnpi_restricted_party(
+        &self,
+        context: &ComplianceContext,
+    ) -> Option<ComplianceViolation> {
+        let mut entries: Vec<(&String, &Vec<RestrictedParty>)> = self
+            .policy
+            .mnpi_config
+            .restricted_parties
+            .iter()
+            .filter(|(key, _)| {
+                let k = key.trim();
+                k.eq_ignore_ascii_case(context.surface.id.trim())
+                    || k.eq_ignore_ascii_case(context.surface.taxonomy.trim())
+            })
+            .collect();
+        // Deterministic match order across HashMap iterations.
+        entries.sort_by_key(|(k, _)| *k);
+
+        for (scope_key, parties) in entries {
+            for party in parties {
+                if party.matches(&context.hedger.id, &context.hedger.affiliations) {
+                    warn!(
+                        hedger_id = %context.hedger.id,
+                        surface_id = %context.surface.id,
+                        restricted_scope = %scope_key,
+                        "Hedger restricted from trading surface due to MNPI policy"
+                    );
+                    let mut details = HashMap::new();
+                    details.insert("hedger_id".to_string(), context.hedger.id.clone());
+                    details.insert("surface_id".to_string(), context.surface.id.clone());
+                    details.insert("matched_rule".to_string(), scope_key.clone());
+                    let suffix = match party.reason.as_deref().map(str::trim) {
+                        Some(reason) if !reason.is_empty() => {
+                            details.insert("reason".to_string(), reason.to_string());
+                            format!(": {reason}")
+                        }
+                        _ => String::new(),
+                    };
+                    return Some(ComplianceViolation {
+                        violation_type: ViolationType::MNPIViolation,
+                        severity: ViolationSeverity::Critical,
+                        description: format!(
+                            "Hedger '{}' is restricted from trading surface '{}' (matched '{scope_key}'){suffix}; attestation does not override this block",
+                            context.hedger.id, context.surface.id
+                        ),
+                        policy_node_id: None,
+                        details,
+                    });
+                }
+            }
         }
 
         None
@@ -1171,6 +1237,7 @@ mod tests {
                 tier: HedgerTier::Tier1,
                 jurisdiction: "US".to_string(),
                 roles: vec!["trader".to_string()],
+                affiliations: vec![],
                 is_retail: false,
                 compliance_status: ComplianceStatus::Approved,
             },
@@ -1192,6 +1259,106 @@ mod tests {
             existing_positions: HashMap::new(),
             attestations: vec![],
         }
+    }
+
+    #[test]
+    fn restricted_party_is_blocked_even_with_valid_attestation() {
+        let mut policy = PolicyGraph::new();
+        policy.mnpi_config.restricted_parties.insert(
+            "FDA-APPROVAL-2024".to_string(),
+            vec![
+                RestrictedParty {
+                    hedger_id: Some("insider-hedger".to_string()),
+                    affiliation: None,
+                    reason: Some("Company insider".to_string()),
+                },
+                RestrictedParty {
+                    hedger_id: None,
+                    affiliation: Some("Acme Pharma".to_string()),
+                    reason: Some("Issuer employee".to_string()),
+                },
+                RestrictedParty {
+                    hedger_id: Some("   ".to_string()),
+                    affiliation: Some("".to_string()),
+                    reason: None,
+                },
+            ],
+        );
+        policy.mnpi_config.restricted_parties.insert(
+            "regulatory".to_string(),
+            vec![RestrictedParty {
+                hedger_id: None,
+                affiliation: Some("FDA".to_string()),
+                reason: Some("Resolving agency staff".to_string()),
+            }],
+        );
+        let checker = ComplianceChecker::new(policy);
+        let valid_attestation = |hedger_id: &str| {
+            vec![Attestation {
+                attestation_type: "MNPI_ATTESTATION".to_string(),
+                attested_at: Utc::now(),
+                expires_at: Utc::now() + Duration::hours(12),
+                hedger_id: hedger_id.to_string(),
+            }]
+        };
+
+        // Match by hedger_id on surface id
+        let mut by_id = create_test_context();
+        by_id.hedger.id = "insider-hedger".to_string();
+        by_id.hedger.roles = vec!["executive".to_string()];
+        by_id.attestations = valid_attestation("insider-hedger");
+        let res = checker.check(&by_id);
+        assert!(!res.approved);
+        assert_eq!(res.violations.len(), 1);
+        assert_eq!(
+            res.violations[0].violation_type,
+            ViolationType::MNPIViolation
+        );
+        assert_eq!(res.violations[0].severity, ViolationSeverity::Critical);
+        assert_eq!(
+            res.violations[0].details["matched_rule"],
+            "FDA-APPROVAL-2024"
+        );
+        assert_eq!(res.violations[0].details["reason"], "Company insider");
+        assert!(matches!(res.decision, ComplianceDecision::Rejected { .. }));
+
+        // Match by affiliation on surface id (case-insensitive)
+        let mut by_aff = create_test_context();
+        by_aff.hedger.affiliations = vec!["acme pharma".to_string()];
+        by_aff.attestations = valid_attestation(&by_aff.hedger.id);
+        let res = checker.check(&by_aff);
+        assert!(!res.approved);
+        assert_eq!(
+            res.violations[0].violation_type,
+            ViolationType::MNPIViolation
+        );
+        assert_eq!(res.violations[0].details["reason"], "Issuer employee");
+
+        // Match by affiliation on taxonomy
+        let mut by_tax = create_test_context();
+        by_tax.surface.id = "OTHER-REG-SURFACE".to_string();
+        by_tax.hedger.affiliations = vec!["fda".to_string()];
+        by_tax.attestations = valid_attestation(&by_tax.hedger.id);
+        let res = checker.check(&by_tax);
+        assert!(!res.approved);
+        assert_eq!(
+            res.violations[0].violation_type,
+            ViolationType::MNPIViolation
+        );
+        assert_eq!(res.violations[0].details["matched_rule"], "regulatory");
+
+        // Unrestricted hedger in covered role still gets attestation requirement
+        let mut unrestricted = create_test_context();
+        unrestricted.hedger.roles = vec!["executive".to_string()];
+        unrestricted.hedger.affiliations = vec!["Unrelated Corp".to_string()];
+        let res = checker.check(&unrestricted);
+        assert!(!res.approved);
+        assert!(matches!(
+            res.decision,
+            ComplianceDecision::RequiresAttestation
+        ));
+        unrestricted.attestations = valid_attestation(&unrestricted.hedger.id);
+        assert!(checker.check(&unrestricted).approved);
     }
 
     #[test]
@@ -1219,6 +1386,24 @@ mod tests {
             result.violations[0].violation_type,
             ViolationType::TaxonomyBlock
         );
+    }
+
+    #[test]
+    fn default_policy_blocks_17_cfr_40_11_categories() {
+        // Regression for #29: terrorism and war were approved under the
+        // default policy (no config file).
+        let checker = ComplianceChecker::with_default_policy();
+        for taxonomy in ["terrorism", "War", "assassination", "gaming"] {
+            let mut context = create_test_context();
+            context.surface.taxonomy = taxonomy.to_string();
+            let result = checker.check(&context);
+            assert!(!result.approved, "{taxonomy} should be blocked");
+            assert_eq!(
+                result.violations[0].violation_type,
+                ViolationType::TaxonomyBlock,
+                "{taxonomy}"
+            );
+        }
     }
 
     #[test]

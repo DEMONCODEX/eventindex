@@ -169,6 +169,7 @@ mod tests {
                 tier: HedgerTier::Tier1,
                 jurisdiction: "US".to_string(),
                 roles: vec!["trader".to_string()],
+                affiliations: vec![],
                 is_retail: false,
                 compliance_status: ComplianceStatus::Approved,
             },

@@ -275,8 +275,10 @@ EventIndex is built for **bona fide hedgers**: enterprises transferring
 timing and event risk that already sits in their budget. It is not a
 betting or prediction product, and the defaults enforce that:
 
-- **Forbidden surfaces.** Sports, entertainment, gaming, elections and
-  celebrity taxonomies are blocked in the default policy graph; deployments
+- **Forbidden surfaces.** The default policy graph blocks the terrorism,
+  assassination, war and gaming taxonomies named in
+  [17 CFR 40.11(a)(1)](https://www.ecfr.gov/current/title-17/chapter-I/part-40/section-40.11), and, as a product choice not required by that
+  rule, sports, entertainment, elections and celebrity; deployments
   can add more (for example crime, mass-casualty, lottery, youth) through
   `[modules.compliance_router].blocked_taxonomies`, and block retail
   participation per jurisdiction with `blocked_jurisdictions`.
@@ -355,7 +357,7 @@ The book's [tools page](https://esploro-group.github.io/governed-by-design/tools
 
 Thank you to everyone who has contributed:
 
-<a href="https://github.com/hunkyukang" title="hunkyukang"><img src="https://github.com/hunkyukang.png?size=96" width="48" height="48" alt="hunkyukang"></a> <a href="https://github.com/suirindo" title="suirindo"><img src="https://github.com/suirindo.png?size=96" width="48" height="48" alt="suirindo"></a><a href="https://github.com/vidde7" title="vidde7"><img src="https://github.com/vidde7.png?size=96" width="48" height="48" alt="vidde7"></a><a href="https://github.com/DYNOSuprovo" title="DYNOSuprovo"><img src="https://github.com/DYNOSuprovo.png?size=96" width="48" height="48" alt="DYNOSuprovo"></a><a href="https://github.com/OussamaBouali88" title="OussamaBouali88"><img src="https://github.com/OussamaBouali88.png?size=96" width="48" height="48" alt="OussamaBouali88"></a><a href="https://github.com/ADAMAMZAR" title="ADAMAMZAR"><img src="https://github.com/ADAMAMZAR.png?size=96" width="48" height="48" alt="ADAMAMZAR"></a><a href="https://github.com/guestgituser67" title="guestgituser67"><img src="https://github.com/guestgituser67.png?size=96" width="48" height="48" alt="guestgituser67"></a>
+<a href="https://github.com/hunkyukang" title="hunkyukang"><img src="https://github.com/hunkyukang.png?size=96" width="48" height="48" alt="hunkyukang"></a> <a href="https://github.com/suirindo" title="suirindo"><img src="https://github.com/suirindo.png?size=96" width="48" height="48" alt="suirindo"></a><a href="https://github.com/vidde7" title="vidde7"><img src="https://github.com/vidde7.png?size=96" width="48" height="48" alt="vidde7"></a><a href="https://github.com/DYNOSuprovo" title="DYNOSuprovo"><img src="https://github.com/DYNOSuprovo.png?size=96" width="48" height="48" alt="DYNOSuprovo"></a><a href="https://github.com/OussamaBouali88" title="OussamaBouali88"><img src="https://github.com/OussamaBouali88.png?size=96" width="48" height="48" alt="OussamaBouali88"></a><a href="https://github.com/ADAMAMZAR" title="ADAMAMZAR"><img src="https://github.com/ADAMAMZAR.png?size=96" width="48" height="48" alt="ADAMAMZAR"></a><a href="https://github.com/guestgituser67" title="guestgituser67"><img src="https://github.com/guestgituser67.png?size=96" width="48" height="48" alt="guestgituser67"></a><a href="https://github.com/DEMONCODEX" title="DEMONCODEX"><img src="https://github.com/DEMONCODEX.png?size=96" width="48" height="48" alt="DEMONCODEX"></a> <a href="https://github.com/2k5shubham" title="2k5shubham"><img src="https://github.com/2k5shubham.png?size=96" width="48" height="48" alt="2k5shubham"></a> <a href="https://github.com/sunny-chokshi" title="sunny-chokshi"><img src="https://github.com/sunny-chokshi.png?size=96" width="48" height="48" alt="sunny-chokshi"></a>
 
 Want to join them? Pick a [good first issue](https://github.com/esploro-group/eventindex/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22+no%3Aassignee), comment to claim it, and see [CONTRIBUTING.md](CONTRIBUTING.md).
 Your merged work also counts toward **[Esploro talent](https://github.com/esploro-group/talent)**, the hub where organisations find and hire people who have shipped esploro-group projects.
