@@ -195,13 +195,68 @@ fn needs_cutoff_basis(event_type: &EventType) -> bool {
     }
 }
 
+fn is_month_name(word: &str) -> bool {
+    matches!(
+        word,
+        "jan"
+            | "january"
+            | "feb"
+            | "february"
+            | "mar"
+            | "march"
+            | "apr"
+            | "april"
+            | "may"
+            | "jun"
+            | "june"
+            | "jul"
+            | "july"
+            | "aug"
+            | "august"
+            | "sep"
+            | "sept"
+            | "september"
+            | "oct"
+            | "october"
+            | "nov"
+            | "november"
+            | "dec"
+            | "december"
+    )
+}
+
+fn is_deadline_token(word: &str, next: Option<&str>) -> bool {
+    if is_month_name(word) || matches!(word, "end" | "close" | "q1" | "q2" | "q3" | "q4") {
+        return true;
+    }
+    if word.len() == 4 && word.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if (1..=2).contains(&word.len())
+        && word.bytes().all(|b| b.is_ascii_digit())
+        && next.is_some_and(is_month_name)
+    {
+        return true;
+    }
+    false
+}
+
 fn contains_by_deadline(text: &str) -> bool {
     let words: Vec<String> = text
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(str::to_ascii_lowercase)
         .collect();
-    words.windows(2).any(|w| w[0] == "by" && !w[1].is_empty())
+    words.iter().enumerate().any(|(i, w)| {
+        if w != "by" {
+            return false;
+        }
+        let Some(first) = words.get(i + 1) else {
+            return false;
+        };
+        let second = words.get(i + 2).map(String::as_str);
+        is_deadline_token(first, second)
+    })
 }
 
 #[cfg(test)]
@@ -382,5 +437,37 @@ mod tests {
             description: "Approved at a nearby facility".to_string(),
         };
         assert!(assess_resolution_risk(&nearby).findings.is_empty());
+
+        for flagged in [
+            "Deal closes by June 30",
+            "Target reached by 2026-12-31",
+            "Launch completed by Q3 2027",
+            "Rule finalized by end of year",
+        ] {
+            let mut p = clean_proposal();
+            p.surface_definition.event_type = EventType::Binary {
+                description: flagged.to_string(),
+            };
+            assert_eq!(
+                codes(&assess_resolution_risk(&p)),
+                vec!["EVENT_VS_CONFIRMATION"],
+                "expected deadline flag for: {flagged}"
+            );
+        }
+
+        for not_flagged in [
+            "Approved by the FDA",
+            "rated by Moody's",
+            "published by BLS",
+        ] {
+            let mut p = clean_proposal();
+            p.surface_definition.event_type = EventType::Binary {
+                description: not_flagged.to_string(),
+            };
+            assert!(
+                assess_resolution_risk(&p).findings.is_empty(),
+                "did not expect deadline flag for: {not_flagged}"
+            );
+        }
     }
 }
